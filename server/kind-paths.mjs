@@ -4,37 +4,39 @@
 // 漂移过两次(routes 缺 6 个 SP3 kind;api-key LIST 6 vs GET 15)。现全部改为
 // import 本表派生函数;kindAlias.CANICAL_KINDS 也由本表 keys 派生——加 kind 只改这里。
 // ns: true = namespaced(路径含 /namespaces/<ns>/);false = 集群级(忽略 ns)。
+// kind: 单数规范 kind(与 discovery item.kind 同形)。issue#24 起兼作 apply 静态兜底表
+// 派生源——discovery 不可用/不可解析时,apply-yaml 按 prefix|kind 反查资源名与 ns 语义。
 export const KIND_API = {
   // core
-  pods: { prefix: '/api/v1', ns: true },
-  services: { prefix: '/api/v1', ns: true },
-  configmaps: { prefix: '/api/v1', ns: true },
-  secrets: { prefix: '/api/v1', ns: true },
-  endpoints: { prefix: '/api/v1', ns: true },
-  limitranges: { prefix: '/api/v1', ns: true },
-  resourcequotas: { prefix: '/api/v1', ns: true },
-  serviceaccounts: { prefix: '/api/v1', ns: true },
-  persistentvolumeclaims: { prefix: '/api/v1', ns: true },
-  namespaces: { prefix: '/api/v1', ns: false },
-  nodes: { prefix: '/api/v1', ns: false },
-  persistentvolumes: { prefix: '/api/v1', ns: false },
+  pods: { prefix: '/api/v1', ns: true, kind: 'Pod' },
+  services: { prefix: '/api/v1', ns: true, kind: 'Service' },
+  configmaps: { prefix: '/api/v1', ns: true, kind: 'ConfigMap' },
+  secrets: { prefix: '/api/v1', ns: true, kind: 'Secret' },
+  endpoints: { prefix: '/api/v1', ns: true, kind: 'Endpoints' },
+  limitranges: { prefix: '/api/v1', ns: true, kind: 'LimitRange' },
+  resourcequotas: { prefix: '/api/v1', ns: true, kind: 'ResourceQuota' },
+  serviceaccounts: { prefix: '/api/v1', ns: true, kind: 'ServiceAccount' },
+  persistentvolumeclaims: { prefix: '/api/v1', ns: true, kind: 'PersistentVolumeClaim' },
+  namespaces: { prefix: '/api/v1', ns: false, kind: 'Namespace' },
+  nodes: { prefix: '/api/v1', ns: false, kind: 'Node' },
+  persistentvolumes: { prefix: '/api/v1', ns: false, kind: 'PersistentVolume' },
   // apps / batch
-  deployments: { prefix: '/apis/apps/v1', ns: true },
-  statefulsets: { prefix: '/apis/apps/v1', ns: true },
-  daemonsets: { prefix: '/apis/apps/v1', ns: true },
-  replicasets: { prefix: '/apis/apps/v1', ns: true },
-  cronjobs: { prefix: '/apis/batch/v1', ns: true },
-  jobs: { prefix: '/apis/batch/v1', ns: true },
+  deployments: { prefix: '/apis/apps/v1', ns: true, kind: 'Deployment' },
+  statefulsets: { prefix: '/apis/apps/v1', ns: true, kind: 'StatefulSet' },
+  daemonsets: { prefix: '/apis/apps/v1', ns: true, kind: 'DaemonSet' },
+  replicasets: { prefix: '/apis/apps/v1', ns: true, kind: 'ReplicaSet' },
+  cronjobs: { prefix: '/apis/batch/v1', ns: true, kind: 'CronJob' },
+  jobs: { prefix: '/apis/batch/v1', ns: true, kind: 'Job' },
   // networking / storage / autoscaling / policy / rbac
-  ingresses: { prefix: '/apis/networking.k8s.io/v1', ns: true },
-  networkpolicies: { prefix: '/apis/networking.k8s.io/v1', ns: true },
-  storageclasses: { prefix: '/apis/storage.k8s.io/v1', ns: false },
-  horizontalpodautoscalers: { prefix: '/apis/autoscaling/v2', ns: true },
-  poddisruptionbudgets: { prefix: '/apis/policy/v1', ns: true },
-  roles: { prefix: '/apis/rbac.authorization.k8s.io/v1', ns: true },
-  rolebindings: { prefix: '/apis/rbac.authorization.k8s.io/v1', ns: true },
-  clusterroles: { prefix: '/apis/rbac.authorization.k8s.io/v1', ns: false },
-  clusterrolebindings: { prefix: '/apis/rbac.authorization.k8s.io/v1', ns: false },
+  ingresses: { prefix: '/apis/networking.k8s.io/v1', ns: true, kind: 'Ingress' },
+  networkpolicies: { prefix: '/apis/networking.k8s.io/v1', ns: true, kind: 'NetworkPolicy' },
+  storageclasses: { prefix: '/apis/storage.k8s.io/v1', ns: false, kind: 'StorageClass' },
+  horizontalpodautoscalers: { prefix: '/apis/autoscaling/v2', ns: true, kind: 'HorizontalPodAutoscaler' },
+  poddisruptionbudgets: { prefix: '/apis/policy/v1', ns: true, kind: 'PodDisruptionBudget' },
+  roles: { prefix: '/apis/rbac.authorization.k8s.io/v1', ns: true, kind: 'Role' },
+  rolebindings: { prefix: '/apis/rbac.authorization.k8s.io/v1', ns: true, kind: 'RoleBinding' },
+  clusterroles: { prefix: '/apis/rbac.authorization.k8s.io/v1', ns: false, kind: 'ClusterRole' },
+  clusterrolebindings: { prefix: '/apis/rbac.authorization.k8s.io/v1', ns: false, kind: 'ClusterRoleBinding' },
 }
 
 const enc = encodeURIComponent
