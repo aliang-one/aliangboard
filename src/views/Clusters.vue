@@ -19,7 +19,9 @@ async function sync() {
   if (syncing.value) return
   syncing.value = true
   try {
-    await store.invalidateAllClusterQueries()
+    // clusterList(my-clusters 映射)是普通 ref、由 loadAvailableClusters 喂,invalidate
+    // 打不到它——同步必须连 my-clusters 一起重拉,否则列表版本陈旧纹丝不动(issue#26 侧修)
+    await Promise.all([store.invalidateAllClusterQueries(), store.loadAvailableClusters()])
     notify('success', t('clusters.synced', { cluster: store.currentCluster }))
   } catch (e) {
     notify('error', t('clusters.syncFailed', { error: e.message || t('clusters.unknownError') }))

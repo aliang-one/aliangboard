@@ -223,6 +223,81 @@ test('updateSecret: 新值敲成与集群编码值完全相同的串 → 视为�
 })
 
 // ========================================================================
+// issue#27(2026-12-13 活体证实):结构化编辑删除 labels/annotations/data 键 → merge-patch
+// 显式 null。SSA(fieldManager=aliangboard&force=true)的「省略即剪除」只作用于本工具独家
+// 拥有的字段——外部工具(kubectl/helm/installer)创建对象的键被省略 = 静默 no-op(force
+// 不能替不在 apply 意图里的键主张所有权),前端却 toast「保存成功」。merge-patch 的显式
+// null 与所有权无关必删。键级 diff 与值编码态无关(secrets data b64 照比);
+// 删键 patch 失败 = 中止不 SSA(主意图未成,不提交其余改动)。
+// ========================================================================
+
+test('updateConfigMap 删 label 键: 先 merge-patch 显式 null,再 SSA(清单不含被删键)', async () => {
+  const store = getStore()
+  stubCache('configmaps', { name: 'my-cm', namespace: 'default', labels: { app: 'x', gone: 'y' }, data: { k: 'v' } })
+  await store.updateConfigMap('my-cm', 'default', { labels: { app: 'x' } })
+  // ① 删键 merge-patch(所有权无关必删)
+  expect(k8s).toHaveBeenCalledTimes(1)
+  const [path, opts] = k8s.mock.calls[0]
+  expect(path).toBe('/api/v1/namespaces/default/configmaps/my-cm')
+  expect(opts.method).toBe('PATCH')
+  expect(opts.headers['content-type']).toBe('application/merge-patch+json')
+  expect(JSON.parse(opts.body)).toEqual({ metadata: { labels: { gone: null } } })
+  // ② SSA 跟上(其余字段照常 apply,清单不含 gone)
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+  expect(applyYaml.mock.calls[0][0]).toContain('app: x')
+  expect(applyYaml.mock.calls[0][0]).not.toContain('gone')
+  expect(invalidateQueries).toHaveBeenCalled()
+})
+
+test('updateConfigMap 同次删 annotation+data 键: 一个 merge-patch 携带两类 null', async () => {
+  const store = getStore()
+  stubCache('configmaps', { name: 'my-cm', namespace: 'default', annotations: { keep: 'a', gone2: 'b' }, data: { k1: 'v1', k2: 'v2' } })
+  await store.updateConfigMap('my-cm', 'default', { annotations: { keep: 'a' }, data: { k1: 'v1' } })
+  expect(k8s).toHaveBeenCalledTimes(1)
+  expect(JSON.parse(k8s.mock.calls[0][1].body)).toEqual({
+    metadata: { annotations: { gone2: null } },
+    data: { k2: null },
+  })
+})
+
+test('updateSecret 删 data 键: merge-patch data null(键级 diff 与 b64 编码态无关)', async () => {
+  const store = getStore()
+  stubCache('secrets', { name: 'my-sec', namespace: 'default', data: { password: 'cGxhaW50ZXh0', gone: 'Z29uZQ==' } })
+  await store.updateSecret('my-sec', 'default', { data: { password: 'newpass' } })
+  expect(k8s).toHaveBeenCalledTimes(1)
+  expect(JSON.parse(k8s.mock.calls[0][1].body)).toEqual({ data: { gone: null } })
+  // SSA 仍走原链路(stringData 明文,issue#15 单编码不变式不受影响)
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+  expect(applyYaml.mock.calls[0][0]).toContain('password: newpass')
+})
+
+test('updateConfigMap 纯新增/改值(无键被删): 不发 merge-patch,直呼 SSA', async () => {
+  const store = getStore()
+  stubCache('configmaps', { name: 'my-cm', namespace: 'default', data: { k: 'old' } })
+  await store.updateConfigMap('my-cm', 'default', { data: { k: 'new', added: 'x' } })
+  expect(k8s).not.toHaveBeenCalled()
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+})
+
+test('updateConfigMap updates 带无中生有的 labels(缓存无 labels): 视为纯新增,不 patch', async () => {
+  const store = getStore()
+  stubCache('configmaps', { name: 'my-cm', namespace: 'default', data: { k: 'v' } })
+  await store.updateConfigMap('my-cm', 'default', { labels: { fresh: '1' } })
+  expect(k8s).not.toHaveBeenCalled()
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+})
+
+test('updateConfigMap 删键 patch 失败: 中止不 SSA,返回 {ok:false}', async () => {
+  const store = getStore()
+  stubCache('configmaps', { name: 'my-cm', namespace: 'default', labels: { gone: 'y' } })
+  k8s.mockRejectedValueOnce(new Error('RBAC denied'))
+  const r = await store.updateConfigMap('my-cm', 'default', { labels: {} })
+  expect(r.ok).toBe(false)
+  expect(applyYaml).not.toHaveBeenCalled()
+  expect(invalidateQueries).toHaveBeenCalled()
+})
+
+// ========================================================================
 // HPA: patchFn 路径（remotePatch → k8s PATCH 定向 patch body）
 // ========================================================================
 
@@ -325,6 +400,82 @@ test('updateConfigMap 缓存未命中: fetch-first GET 兜底后 applyYaml 被�
   await expect(store.updateConfigMap('missing', 'default', { data: {} })).resolves.toEqual({ ok: true })
   expect(applyYaml).toHaveBeenCalledTimes(1)
   expect(invalidateQueries).toHaveBeenCalled()
+})
+
+// ========================================================================
+// Secret 网关列表掩码行 → update 必须 fetch-first(2026-12-13 对抗审查 P0)
+// ========================================================================
+// gateway slimListBody 对 SecretList 信封值位掩码后,列表缓存行 data 值='*** (N chars,
+// #fp)'(键保留)。掩码行直接进 update 合并:labels/annotations 编辑携掩码 data 被 apiserver
+// 拒(掩码串非合法 b64 → 响亮失败,且 issue#27 删键 merge-patch 已先成功=状态分裂);
+// 二进制键 b64² 静默腐坏。守卫:掩码形态视同缓存未命中 → fetch 单对象 GET 取真值;
+// fetch 也失败则 fail-closed 拒绝编辑(宁可不写,不写垃圾)。
+
+const TEXT_B64 = Buffer.from('hello', 'utf8').toString('base64')                        // aGVsbG8=
+const BINARY_B64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString('base64')             // 非法 UTF-8,tryDecodeBase64 必败
+
+test('updateSecret: 掩码列表缓存行视同未命中 → fetch 真值合并(无掩码串/二进制键字节不动)', async () => {
+  const store = getStore()
+  stubCache('secrets', {
+    name: 'my-sec', namespace: 'default', type: 'Opaque', keys: 2, binaryKeys: ['blob'],
+    data: { password: '*** (5 chars, #abcd1234)', blob: '*** (4 chars, #1234abcd)' },
+    labels: {}, annotations: {}, age: '1d',
+  })
+  // fetchSecret → api.k8s GET 单对象(不经列表瘦身,真值);mapSecret 原样透传 data b64
+  k8s.mockImplementation(async path => {
+    if (path === '/api/v1/namespaces/default/secrets/my-sec') {
+      return { kind: 'Secret', apiVersion: 'v1', metadata: { name: 'my-sec', namespace: 'default' }, type: 'Opaque', data: { password: TEXT_B64, blob: BINARY_B64 } }
+    }
+    return {}
+  })
+  // 视图(NsSecretDetail.saveEdit)全量回传:文本键解码明文,二进制键 b64 原样透传
+  await store.updateSecret('my-sec', 'default', { data: { password: 'hello', blob: BINARY_B64 } })
+
+  expect(k8s).toHaveBeenCalledWith('/api/v1/namespaces/default/secrets/my-sec')
+  const yaml = applyYaml.mock.calls[0][0]
+  expect(yaml).not.toContain('***')                    // 掩码串绝不进清单
+  const doc = yamlLoad(yaml)
+  // 生成器把可解码值路由 stringData(明文态)/不可解码留 data(b64 态);模拟 apiserver
+  // 落库(stringData→编码进 data)后逐键比对:
+  const landed = Object.fromEntries(Object.entries(doc.stringData || {}).map(([k, v]) => [k, Buffer.from(v, 'utf8').toString('base64')]))
+  expect(landed.password).toBe(TEXT_B64)               // 文本键落库字节 = 集群现值
+  expect(doc.data.blob).toBe(BINARY_B64)               // base 命中等值 → 字节保持,无 b64²
+  expect(doc.stringData?.blob).toBeUndefined()         // b64² 通路被断
+})
+
+test('updateSecret: 掩码缓存 + labels-only 编辑 → merged 携真值 data(apiserver 不会 422)', async () => {
+  const store = getStore()
+  stubCache('secrets', {
+    name: 'my-sec', namespace: 'default', type: 'Opaque', keys: 1, binaryKeys: [],
+    data: { password: '*** (10 chars, #abcd1234)' },
+    labels: { app: 'x' }, annotations: {}, age: '1d',
+  })
+  k8s.mockImplementation(async path => {
+    if (path === '/api/v1/namespaces/default/secrets/my-sec') {
+      return { kind: 'Secret', apiVersion: 'v1', metadata: { name: 'my-sec', namespace: 'default', labels: { app: 'x' } }, type: 'Opaque', data: { password: TEXT_B64 } }
+    }
+    return {}
+  })
+  await store.updateSecret('my-sec', 'default', { labels: { app: 'x', tier: 'y' } })
+  const yaml = applyYaml.mock.calls[0][0]
+  expect(yaml).not.toContain('***')
+  const doc = yamlLoad(yaml)
+  expect(doc.metadata.labels).toEqual({ app: 'x', tier: 'y' })
+  // data 走真值(可解码 → stringData 明文态,落库即原字节),不再是非法 b64 的掩码串
+  expect(doc.stringData?.password ?? doc.data?.password).toBeTruthy()
+})
+
+test('updateSecret: 掩码缓存且 fetch 失败 → fail-closed {ok:false},不发 SSA', async () => {
+  const store = getStore()
+  stubCache('secrets', {
+    name: 'my-sec', namespace: 'default', type: 'Opaque', keys: 1, binaryKeys: [],
+    data: { password: '*** (10 chars, #abcd1234)' },
+    labels: {}, annotations: {}, age: '1d',
+  })
+  k8s.mockRejectedValue(new Error('upstream timeout'))
+  const r = await store.updateSecret('my-sec', 'default', { labels: { a: 'b' } })
+  expect(r.ok).toBe(false)
+  expect(applyYaml).not.toHaveBeenCalled()
 })
 
 // ========================================================================

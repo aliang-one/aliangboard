@@ -97,6 +97,20 @@ export function createCrudDomain({ aliangTag, currentCluster, namespaceList, fet
   //   · 缓存未命中：仅 invalidate（下次有缓存再编辑），不抛
   // - delete: api.k8s DELETE → invalidateResource
   // 集中 await + invalidateResource，结构性消灭 await-race。
+  // 网关 Secret 列表掩码形态(与 server/secret-mask.mjs MASK_PATTERN 同形,改一处必同步
+  // 另一处):值→'*** (N chars, #sha1-8)',键保留。列表缓存行带掩码值时不可用于写合并
+  // (见 update 内守卫),必须视同缓存未命中。
+  const MASKED_VALUE = /^\*\*\* \(\d+ chars, #[0-9a-f]{8}\)$/
+  const hasMaskedValues = cur => {
+    for (const f of ['data', 'binaryData']) {
+      const src = cur?.[f]
+      if (!src || typeof src !== 'object') continue
+      for (const v of Object.values(src)) {
+        if (typeof v === 'string' && MASKED_VALUE.test(v)) return true
+      }
+    }
+    return false
+  }
   function makeCrud(plural, spec) {
     const { kind, group, resource, namespaced, genType = resource, genExtra = false,
             beforeSave, customYaml, patchFn, sideEffects, skipRemoteUpdate, fetch } = spec
@@ -123,12 +137,48 @@ export function createCrudDomain({ aliangTag, currentCluster, namespaceList, fet
     async function update(name, ns, updates) {
       if (skipRemoteUpdate) return { ok: true }
       let cur = fromCache(name, ns)
+      // 网关 Secret 列表值掩码(2026-12-13 对抗审查 P0 活体复现):列表行的 data 值是
+      // 「长度+指纹」掩码串(键保留),带掩码值的缓存行视同未命中——掩码串进写合并 =
+      // labels/annotations 编辑携掩码 data 被 apiserver 拒(非合法 b64,响亮失败,且
+      // issue#27 删键 merge-patch 已先成功=服务端已删而 UI 报失败的状态分裂);二进制键
+      // b64² 静默腐坏(base 掩码≠透传 b64 → 重编码,b64² 可解码 → stringData → 集群
+      // 落 b64²)。fetch-first 单对象 GET 取真值;fetch 也失败则拒绝编辑(fail-closed:
+      // 宁可不写,不写垃圾)。
+      if (cur && hasMaskedValues(cur)) cur = null
       if (!cur && fetch) cur = await fetch(name, ns).catch(() => null)
       let r
       if (patchFn) {
         r = await remotePatch(itemApi(name, ns), patchFn(name, ns, updates, cur || {}), kind)
       } else {
         if (!cur) { invalidateResource(plural); return { ok: false, skipped: true } }
+        // 删除键走 merge-patch 显式 null（issue#27,2026-12-13 活体证实）：SSA 的「省略即剪除」
+        // 只对本工具(fieldManager=aliangboard)独家拥有的字段生效——外部工具(kubectl/helm/
+        // installer)创建对象的 labels/annotations/data 键被省略 = 静默 no-op(force 不能替
+        // 不在 apply 意图里的键主张所有权),前端却 toast「保存成功」。merge-patch 的显式 null
+        // 与所有权无关必删(sweepStorageClassDefaults 同款先例)。键级 diff 与值的编码态无关
+        // (secrets data b64 照比);只 diff updates 里出现的字段(视图按字段定点提交)。
+        // 删键 patch 失败 = 中止不 SSA:主意图(删除)未成,不提交其余改动。
+        const deletions = {}
+        for (const f of ['labels', 'annotations', 'data']) {
+          const next = updates[f], prev = cur[f]
+          if (!next || !prev) continue
+          const gone = Object.keys(prev).filter(k => !(k in next))
+          if (gone.length) deletions[f] = Object.fromEntries(gone.map(k => [k, null]))
+        }
+        if (Object.keys(deletions).length) {
+          const patch = {}
+          if (deletions.labels || deletions.annotations) patch.metadata = {}
+          if (deletions.labels) patch.metadata.labels = deletions.labels
+          if (deletions.annotations) patch.metadata.annotations = deletions.annotations
+          if (deletions.data) patch.data = deletions.data
+          try {
+            await patchSilent(itemApi(name, ns), patch)
+          } catch (e) {
+            notify('error', `${kind}${i18n.global.t('store.saveFailed')}：${e.message || i18n.global.t('store.permissionDeniedOrConflict')}`)
+            invalidateResource(plural)
+            return { ok: false }
+          }
+        }
         const merged = { ...cur, ...(beforeSave ? beforeSave(updates, cur) : updates) }
         // merged 已过 beforeSave（编码态；与 add() 的明文入参不同空间）——远端清单必须直呼底层
         // 生成器，走 yamlOf 会再跑一次 beforeSave → secrets 全量 data 双重编码（issue#15：

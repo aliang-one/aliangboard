@@ -7,6 +7,7 @@ import { useResourceList } from '@/composables/useK8sQuery'
 import { useTableColumns } from '@/composables/useTableColumns'
 import { useQueryClient } from '@tanstack/vue-query'
 import Breadcrumbs from '@/components/common/Breadcrumbs.vue'
+import AsyncState from '@/components/common/AsyncState.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Modal from '@/components/common/Modal.vue'
 import Pagination from '@/components/common/Pagination.vue'
@@ -124,7 +125,18 @@ function goDetail(row) {
       </div>
     </div>
 
-    <DataTable v-if="filtered.length" :headers="headers" :rows="paginated" column-key="nsConfigMaps" selectable v-model:selection="selected" row-key="name" @row-click="goDetail">
+    <!-- 诚实三态(2026-12-13,与 NsSecrets 同构):loading/失败不再伪装成空态 -->
+    <AsyncState
+      :loading="configmapsQuery.isLoading.value"
+      :error="configmapsQuery.isError.value && !nsConfigMaps.length ? configmapsQuery.error.value : null"
+      :retry="() => configmapsQuery.refetch()"
+    >
+      <!-- 重拉失败但有旧值:表格保留,顶部横幅透传本轮失败原因 -->
+      <div v-if="configmapsQuery.isError.value && nsConfigMaps.length" class="flex items-center justify-between gap-sm mb-sm px-md py-xs bg-error-container/20 border border-error/30 rounded-lg text-error text-body-sm">
+        <span class="truncate min-w-0">{{ configmapsQuery.error.value?.message || t('component.asyncState.loadFailed') }}</span>
+        <button @click="configmapsQuery.refetch()" class="shrink-0 font-semibold hover:opacity-80">{{ t('component.asyncState.retry') }}</button>
+      </div>
+      <DataTable v-if="filtered.length" :headers="headers" :rows="paginated" column-key="nsConfigMaps" selectable v-model:selection="selected" row-key="name" @row-click="goDetail">
       <template #name="{ row }">
         <div class="flex items-center gap-sm">
           <span class="material-symbols-outlined text-secondary text-sm shrink-0">description</span>
@@ -155,6 +167,7 @@ function goDetail(row) {
       <button v-if="search" @click="search = ''" class="mt-xs px-3 py-1.5 max-sm:min-h-[40px] border border-outline-variant rounded-lg text-body-sm font-medium hover:bg-surface-container-high">{{ t('ns.configmaps.clearSearch') }}</button>
       <button v-else data-testid="open-create" @click="showCreateModal = true" class="mt-xs px-3 py-1.5 max-sm:min-h-[40px] bg-primary text-on-primary rounded-lg text-body-sm font-semibold hover:opacity-90">{{ t('ns.configmaps.createShort') }}</button>
     </div>
+    </AsyncState>
   </section>
 
   <!-- Create ConfigMap Modal（富组件） -->
