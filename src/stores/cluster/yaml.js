@@ -63,7 +63,9 @@ export function createYamlDomain({ getCurrentNamespace }) {
         if (resource.sessionAffinityTimeout != null) extras.push(`  sessionAffinityConfig:\n    clientIP:\n      timeoutSeconds: ${resource.sessionAffinityTimeout}`)
       }
       if (resource.externalTrafficPolicy) extras.push(`  externalTrafficPolicy: ${resource.externalTrafficPolicy}`)
-      if (resource.internalTrafficPolicy && resource.internalTrafficPolicy !== 'Cluster') extras.push(`  internalTrafficPolicy: ${resource.internalTrafficPolicy}`)
+      // 恒吐(ExternalName 除外):曾只在 ≠Cluster 时吐——Local→Cluster「改回默认」
+      // 被省略 = SSA 意图里无此字段,集群已有 Local 原样存活,静默 no-op
+      if (!isExtName && resource.internalTrafficPolicy) extras.push(`  internalTrafficPolicy: ${resource.internalTrafficPolicy}`)
       if (resource.publishNotReadyAddresses) extras.push(`  publishNotReadyAddresses: true`)
       const extraYaml = extras.length ? '\n' + extras.join('\n') : ''
       return `apiVersion: v1
@@ -424,11 +426,18 @@ ${resource.rules?.map(r => `- apiGroups: [${(r.apiGroups || ['']).map(g => `"${g
     }
 
     if (type === 'serviceaccount') {
+      // 无损不变式（2026-12-13 同族审计）：曾为桩只吐 metadata——automount/
+      // imagePullSecrets 编辑后整字段蒸发。automount=false 是有意义值必须显式吐
+      // （省略 = API 默认 true 回滚）;imagePullSecrets 空数组的删除由 crud.js
+      // specArrays merge-patch 兜底（此处只在非空时吐,纯净 SA 保持无 spec 块）。
+      const specLines = []
+      if (resource.automountServiceAccountToken !== undefined) specLines.push(`  automountServiceAccountToken: ${resource.automountServiceAccountToken}`)
+      if (resource.imagePullSecrets?.length) specLines.push(`  imagePullSecrets:\n${resource.imagePullSecrets.map(s => `  - name: ${yamlQ(s.name || '')}`).join('\n')}`)
       return `apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: ${yamlQ(name)}
-  namespace: ${yamlQ(ns)}`
+  namespace: ${yamlQ(ns)}${specLines.length ? `\nspec:\n${specLines.join('\n')}` : ''}`
     }
 
     if (type === 'rolebinding') {

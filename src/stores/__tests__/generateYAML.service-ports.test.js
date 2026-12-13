@@ -72,3 +72,15 @@ test('自动补名不改动调用方传入的 portList 对象(纯函数性,防�
   yamlOf([row, { ...row, port: 443, targetPort: 8443 }])
   expect(row.name).toBe('')
 })
+
+// Local→Cluster 回退(2026-12-13 同族审计):字段为 Cluster 时旧实现省略不吐 →
+// SSA apply 里 Cluster 不在意图 = 已有 Local 字段原样存活,「改回默认」静默 no-op。
+// 编辑器有值(哪怕等于 API 默认)生成器必须显式吐出,回退才落盘。
+test('internalTrafficPolicy=Cluster 显式输出(回退默认值必须可落盘)', () => {
+  const y = store.generateYAML('service', {
+    name: 'kind-svc', namespace: 'demo', type: 'ClusterIP',
+    selector: { app: 'web' }, portList: [], ports: '80:80/TCP',
+    internalTrafficPolicy: 'Cluster',
+  })
+  expect(y).toContain('internalTrafficPolicy: Cluster')
+})

@@ -488,6 +488,10 @@ export const mapServiceAccount = item => ({
   age: ageOf(item.metadata?.creationTimestamp),
   labels: item.metadata?.labels || {},
   annotations: item.metadata?.annotations || {},
+  // 详情页「已启用」徽标与编辑框回显靠此字段;曾缺失导致 automount 恒显示 true
+  // (undefined ? true)。两字段 API 真身在 spec 下(2026-12-13 同族审计)。
+  automountServiceAccountToken: item.spec?.automountServiceAccountToken,
+  imagePullSecrets: item.spec?.imagePullSecrets || [],
 })
 export const mapRoleBinding = item => ({
   name: item.metadata?.name,

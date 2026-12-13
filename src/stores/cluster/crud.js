@@ -179,6 +179,43 @@ export function createCrudDomain({ aliangTag, currentCluster, namespaceList, fet
             return { ok: false }
           }
         }
+        // spec 级删键/删项（issue#27 同族，2026-12-13 全局审计「全修 4 个」）：spec 内 map
+        // 字段（Service selector / NP podSelector.matchLabels / Quota hard）删键同被 SSA
+        // 所有权剪除，与 metadata 同构走显式 null；关联列表字段（Service ports
+        // mergeKey=port / SA imagePullSecrets mergeKey=name）删项被省略 = 静默存活，
+        // merge-patch 对数组**整体替换**（RFC7386 数组不合并、与所有权无关；mergeKey
+        // 仅用于检测被删项）。声明在 RESOURCE_SPECS：specMaps = 字段→spec 内点路径；
+        // specArrays = 字段→[点路径, mergeKey]。只 diff updates 里出现的字段（视图定点提交）。
+        // patch 失败同 metadata 同款：中止不 SSA（主意图未成，不提交其余改动）。
+        const specDeletions = []
+        for (const [f, path] of Object.entries(spec.specMaps || {})) {
+          const next = updates[f], prev = cur[f]
+          if (!next || !prev) continue
+          const gone = Object.keys(prev).filter(k => !(k in next))
+          if (gone.length) specDeletions.push([path, Object.fromEntries(gone.map(k => [k, null]))])
+        }
+        for (const [f, [path, mergeKey]] of Object.entries(spec.specArrays || {})) {
+          const next = updates[f], prev = cur[f]
+          if (!Array.isArray(next) || !Array.isArray(prev)) continue
+          const kept = new Set(next.map(e => e?.[mergeKey]).filter(v => v != null))
+          if (prev.some(e => e?.[mergeKey] != null && !kept.has(e[mergeKey]))) specDeletions.push([path, next])
+        }
+        if (specDeletions.length) {
+          const patch = { spec: {} }
+          for (const [path, body] of specDeletions) {
+            const parts = path.split('.')
+            let tgt = patch.spec
+            for (const seg of parts.slice(0, -1)) tgt = tgt[seg] ??= {}
+            tgt[parts[parts.length - 1]] = body
+          }
+          try {
+            await patchSilent(itemApi(name, ns), patch)
+          } catch (e) {
+            notify('error', `${kind}${i18n.global.t('store.saveFailed')}：${e.message || i18n.global.t('store.permissionDeniedOrConflict')}`)
+            invalidateResource(plural)
+            return { ok: false }
+          }
+        }
         const merged = { ...cur, ...(beforeSave ? beforeSave(updates, cur) : updates) }
         // merged 已过 beforeSave（编码态；与 add() 的明文入参不同空间）——远端清单必须直呼底层
         // 生成器，走 yamlOf 会再跑一次 beforeSave → secrets 全量 data 双重编码（issue#15：
@@ -215,15 +252,25 @@ export function createCrudDomain({ aliangTag, currentCluster, namespaceList, fet
     configmaps: { kind: 'ConfigMap', group: '/api/v1', resource: 'configmaps', namespaced: true, genType: 'configmap', fetch: fetchConfigMap },
     secrets: { kind: 'Secret', group: '/api/v1', resource: 'secrets', namespaced: true, genType: 'secret', beforeSave: (s, cur) => (s.data ? { ...s, data: encodeSecretData(s.data, cur?.data) } : s), fetch: fetchSecret },
     pvcs: { kind: 'PVC', group: '/api/v1', resource: 'persistentvolumeclaims', namespaced: true, genType: 'pvc', fetch: fetchPVC },
-    services: { kind: 'Service', group: '/api/v1', resource: 'services', namespaced: true, genType: 'service', fetch: fetchService, sideEffects: {
+    services: { kind: 'Service', group: '/api/v1', resource: 'services', namespaced: true, genType: 'service', fetch: fetchService,
+      // spec 删键/删项描述符（2026-12-13 同族审计）：selector 删键显式 null;ports 是
+      // 关联列表（mergeKey=port）,行字段名 portList → spec.ports,删项走数组整体替换
+      specMaps: { selector: 'selector' }, specArrays: { portList: ['ports', 'port'] }, sideEffects: {
       onAdd: svc => { const ns = namespaceList.value.find(n => n.name === svc.namespace); if (ns) ns.services = (ns.services || 0) + 1 },
       onDelete: (_n, ns) => { const nsObj = namespaceList.value.find(n => n.name === ns); if (nsObj) nsObj.services = Math.max(0, (nsObj.services || 0) - 1) },
     } },
-    networkpolicies: { kind: 'NetworkPolicy', group: '/apis/networking.k8s.io/v1', resource: 'networkpolicies', namespaced: true, genType: 'networkpolicy', fetch: fetchNetworkPolicy },
+    networkpolicies: { kind: 'NetworkPolicy', group: '/apis/networking.k8s.io/v1', resource: 'networkpolicies', namespaced: true, genType: 'networkpolicy', fetch: fetchNetworkPolicy,
+      // podSelector 行字段是扁平 matchLabels map,spec 真身在 podSelector.matchLabels;
+      // merge-patch 对象递归合并 → 只动 matchLabels,同层的 matchExpressions 原样保全
+      specMaps: { podSelector: 'podSelector.matchLabels' } },
     hpas: { kind: 'HPA', group: '/apis/autoscaling/v2', resource: 'horizontalpodautoscalers', namespaced: true, genType: 'hpa', patchFn: hpaPatchFn, fetch: fetchHPA },
-    resourcequotas: { kind: 'ResourceQuota', group: '/api/v1', resource: 'resourcequotas', namespaced: true, genType: 'resourcequota', fetch: fetchResourceQuota },
+    resourcequotas: { kind: 'ResourceQuota', group: '/api/v1', resource: 'resourcequotas', namespaced: true, genType: 'resourcequota', fetch: fetchResourceQuota,
+      // hard 含外部工具创建的任意 quota 键(count/*.*)——视图基线保全全量提交,删键显式 null
+      specMaps: { hard: 'hard' } },
     limitranges: { kind: 'LimitRange', group: '/api/v1', resource: 'limitranges', namespaced: true, genType: 'limitrange', fetch: fetchLimitRange },
-    serviceaccounts: { kind: 'ServiceAccount', group: '/api/v1', resource: 'serviceaccounts', namespaced: true, genType: 'serviceaccount', fetch: fetchServiceAccount },
+    serviceaccounts: { kind: 'ServiceAccount', group: '/api/v1', resource: 'serviceaccounts', namespaced: true, genType: 'serviceaccount', fetch: fetchServiceAccount,
+      // imagePullSecrets 关联列表（mergeKey=name）,删项走数组整体替换
+      specArrays: { imagePullSecrets: ['imagePullSecrets', 'name'] } },
     rolebindings: { kind: 'RoleBinding', group: '/apis/rbac.authorization.k8s.io/v1', resource: 'rolebindings', namespaced: true, genType: 'rolebinding', fetch: fetchRoleBinding },
     poddisruptionbudgets: { kind: 'PDB', group: '/apis/policy/v1', resource: 'poddisruptionbudgets', namespaced: true, genType: 'pdb', genExtra: true, fetch: fetchPDB },
     ingresses: { kind: 'Ingress', group: '/apis/networking.k8s.io/v1', resource: 'ingresses', namespaced: true, genType: 'ingress', fetch: fetchIngress },

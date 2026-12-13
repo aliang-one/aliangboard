@@ -59,14 +59,18 @@ function openEditModal() {
 
 function handleEdit() {
   const f = editForm.value
-  const hard = {}
+  const hard = { ...rq.value.hard }
   const used = { ...rq.value.used }
-  if (f.cpuHard) hard['limits.cpu'] = milliToCpu(Number(f.cpuHard))
-  if (f.memoryHard) hard['limits.memory'] = f.memoryHard
-  if (f.podsHard) hard.pods = f.podsHard
-  if (f.servicesHard) hard.services = f.servicesHard
-  if (f.pvcHard) hard.persistentvolumeclaims = f.pvcHard
-  if (f.storageHard) hard['requests.storage'] = f.storageHard
+  // 基线保全(2026-12-13 同族审计):外部工具创建的 quota 键(count/deployments.apps
+  // 等)不在固定字段名单,从 6 字段重建 hard 会把它们丢出提交载荷 → store 级 diff 视为
+  // 「被删」真删掉。基线 {...hard} 起底:已知键有值覆盖、清空删键,未知键原样保全。
+  const setOrDel = (key, v) => { if (v) hard[key] = v; else delete hard[key] }
+  setOrDel('limits.cpu', f.cpuHard ? milliToCpu(Number(f.cpuHard)) : '')
+  setOrDel('limits.memory', f.memoryHard)
+  setOrDel('pods', f.podsHard)
+  setOrDel('services', f.servicesHard)
+  setOrDel('persistentvolumeclaims', f.pvcHard)
+  setOrDel('requests.storage', f.storageHard)
   store.updateResourceQuota(route.params.name, route.params.namespace, { hard, used })
   showEditModal.value = false
 }
