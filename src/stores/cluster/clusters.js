@@ -19,7 +19,10 @@ export function createClustersDomain({ cluster, activeApiServerRef, apiReachable
       const res = await authApi.myClusters()
       clusterList.value = (res.clusters || []).map(c => ({
         id: c.id, name: c.name, apiServer: c.apiServer,
-        version: c.version || 'unknown', status: 'Healthy', distribution: 'Kubernetes',
+        version: c.version || 'unknown',
+        // 透传服务端字段(无值才落默认):硬编码会让服务端未来的真实健康/发行版单方面被
+        // 前端覆盖成假值(issue#26 侧修,2026-12-13)。
+        status: c.status || 'Healthy', distribution: c.distribution || 'Kubernetes',
       }))
     } catch { /* 静默:调用方以旧列表兜底 */ }
   }

@@ -59,3 +59,16 @@ test('「新增集群」指 /add-cluster(不再绕 /login)', async () => {
   await w.findAll('button').find(b => b.text().includes('添加集群') || b.text().includes('Add')).trigger('click')
   expect(pushMock).toHaveBeenCalledWith('/add-cluster')
 })
+
+// issue#26 侧修:同步按钮此前只 invalidate Vue Query,而 clusterList(my-clusters 映射)
+// 是普通 ref、由 onMounted 的 loadAvailableClusters 喂——点同步列表纹丝不动,版本陈旧
+// (升级后连过一次也刷不出来)。修复:同步 = invalidate + 重拉 my-clusters。
+test('点同步:除 invalidate 外重拉 my-clusters(loadAvailableClusters)', async () => {
+  const w = mount(Clusters, { global: { plugins: [i18n] } })
+  await flushPromises()
+  expect(loadMock).toHaveBeenCalledTimes(1)   // onMounted 首拉
+  const btn = w.findAll('button').find(b => b.text().includes('同步') || b.text().includes('Sync'))
+  await btn.trigger('click')
+  await flushPromises()
+  expect(loadMock).toHaveBeenCalledTimes(2)
+})

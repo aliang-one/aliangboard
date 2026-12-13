@@ -850,6 +850,13 @@ export function createAuthRoutes(deps) {
           const probe = await requestKubernetes(k8sSession, '/version')
           k8sSession.version = probe.body?.gitVersion || 'unknown'
           versionCache.set(cluster.id, { sig: vsig, version: k8sSession.version, at: Date.now() })
+          // 集群升级自愈(issue#26,2026-12-13):version 列只在建集群时探活写入,此前无任何
+          // UPDATE 路径——/api/my-clusters(集群管理页/侧栏切换列表/用户中心卡片)永远回显
+          // 建表旧版本,与 connect 响应的活探测新版本自相矛盾。连接即探活,探到新版本顺手
+          // 回写;unknown 不写(探活失败/不可解析不应抹掉已知值),失败不阻塞连接主链。
+          if (k8sSession.version && k8sSession.version !== 'unknown' && k8sSession.version !== cluster.version) {
+            try { db.prepare('UPDATE clusters SET version=? WHERE id=?').run(k8sSession.version, cluster.id) } catch { /* 列缺等:展示位陈旧可容忍 */ }
+          }
         }
         const k8sToken = randomUUID()
         // CSO #11:重连先吊销旧 k8s token(旧行为只覆盖单标量,旧行留存成孤儿活 8h、重启还复活)
