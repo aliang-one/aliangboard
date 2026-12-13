@@ -223,6 +223,81 @@ test('updateSecret: 新值敲成与集群编码值完全相同的串 → 视为�
 })
 
 // ========================================================================
+// issue#27(2026-12-13 活体证实):结构化编辑删除 labels/annotations/data 键 → merge-patch
+// 显式 null。SSA(fieldManager=aliangboard&force=true)的「省略即剪除」只作用于本工具独家
+// 拥有的字段——外部工具(kubectl/helm/installer)创建对象的键被省略 = 静默 no-op(force
+// 不能替不在 apply 意图里的键主张所有权),前端却 toast「保存成功」。merge-patch 的显式
+// null 与所有权无关必删。键级 diff 与值编码态无关(secrets data b64 照比);
+// 删键 patch 失败 = 中止不 SSA(主意图未成,不提交其余改动)。
+// ========================================================================
+
+test('updateConfigMap 删 label 键: 先 merge-patch 显式 null,再 SSA(清单不含被删键)', async () => {
+  const store = getStore()
+  stubCache('configmaps', { name: 'my-cm', namespace: 'default', labels: { app: 'x', gone: 'y' }, data: { k: 'v' } })
+  await store.updateConfigMap('my-cm', 'default', { labels: { app: 'x' } })
+  // ① 删键 merge-patch(所有权无关必删)
+  expect(k8s).toHaveBeenCalledTimes(1)
+  const [path, opts] = k8s.mock.calls[0]
+  expect(path).toBe('/api/v1/namespaces/default/configmaps/my-cm')
+  expect(opts.method).toBe('PATCH')
+  expect(opts.headers['content-type']).toBe('application/merge-patch+json')
+  expect(JSON.parse(opts.body)).toEqual({ metadata: { labels: { gone: null } } })
+  // ② SSA 跟上(其余字段照常 apply,清单不含 gone)
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+  expect(applyYaml.mock.calls[0][0]).toContain('app: x')
+  expect(applyYaml.mock.calls[0][0]).not.toContain('gone')
+  expect(invalidateQueries).toHaveBeenCalled()
+})
+
+test('updateConfigMap 同次删 annotation+data 键: 一个 merge-patch 携带两类 null', async () => {
+  const store = getStore()
+  stubCache('configmaps', { name: 'my-cm', namespace: 'default', annotations: { keep: 'a', gone2: 'b' }, data: { k1: 'v1', k2: 'v2' } })
+  await store.updateConfigMap('my-cm', 'default', { annotations: { keep: 'a' }, data: { k1: 'v1' } })
+  expect(k8s).toHaveBeenCalledTimes(1)
+  expect(JSON.parse(k8s.mock.calls[0][1].body)).toEqual({
+    metadata: { annotations: { gone2: null } },
+    data: { k2: null },
+  })
+})
+
+test('updateSecret 删 data 键: merge-patch data null(键级 diff 与 b64 编码态无关)', async () => {
+  const store = getStore()
+  stubCache('secrets', { name: 'my-sec', namespace: 'default', data: { password: 'cGxhaW50ZXh0', gone: 'Z29uZQ==' } })
+  await store.updateSecret('my-sec', 'default', { data: { password: 'newpass' } })
+  expect(k8s).toHaveBeenCalledTimes(1)
+  expect(JSON.parse(k8s.mock.calls[0][1].body)).toEqual({ data: { gone: null } })
+  // SSA 仍走原链路(stringData 明文,issue#15 单编码不变式不受影响)
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+  expect(applyYaml.mock.calls[0][0]).toContain('password: newpass')
+})
+
+test('updateConfigMap 纯新增/改值(无键被删): 不发 merge-patch,直呼 SSA', async () => {
+  const store = getStore()
+  stubCache('configmaps', { name: 'my-cm', namespace: 'default', data: { k: 'old' } })
+  await store.updateConfigMap('my-cm', 'default', { data: { k: 'new', added: 'x' } })
+  expect(k8s).not.toHaveBeenCalled()
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+})
+
+test('updateConfigMap updates 带无中生有的 labels(缓存无 labels): 视为纯新增,不 patch', async () => {
+  const store = getStore()
+  stubCache('configmaps', { name: 'my-cm', namespace: 'default', data: { k: 'v' } })
+  await store.updateConfigMap('my-cm', 'default', { labels: { fresh: '1' } })
+  expect(k8s).not.toHaveBeenCalled()
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+})
+
+test('updateConfigMap 删键 patch 失败: 中止不 SSA,返回 {ok:false}', async () => {
+  const store = getStore()
+  stubCache('configmaps', { name: 'my-cm', namespace: 'default', labels: { gone: 'y' } })
+  k8s.mockRejectedValueOnce(new Error('RBAC denied'))
+  const r = await store.updateConfigMap('my-cm', 'default', { labels: {} })
+  expect(r.ok).toBe(false)
+  expect(applyYaml).not.toHaveBeenCalled()
+  expect(invalidateQueries).toHaveBeenCalled()
+})
+
+// ========================================================================
 // HPA: patchFn 路径（remotePatch → k8s PATCH 定向 patch body）
 // ========================================================================
 

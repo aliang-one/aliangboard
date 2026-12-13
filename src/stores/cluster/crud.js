@@ -129,6 +129,34 @@ export function createCrudDomain({ aliangTag, currentCluster, namespaceList, fet
         r = await remotePatch(itemApi(name, ns), patchFn(name, ns, updates, cur || {}), kind)
       } else {
         if (!cur) { invalidateResource(plural); return { ok: false, skipped: true } }
+        // 删除键走 merge-patch 显式 null（issue#27,2026-12-13 活体证实）：SSA 的「省略即剪除」
+        // 只对本工具(fieldManager=aliangboard)独家拥有的字段生效——外部工具(kubectl/helm/
+        // installer)创建对象的 labels/annotations/data 键被省略 = 静默 no-op(force 不能替
+        // 不在 apply 意图里的键主张所有权),前端却 toast「保存成功」。merge-patch 的显式 null
+        // 与所有权无关必删(sweepStorageClassDefaults 同款先例)。键级 diff 与值的编码态无关
+        // (secrets data b64 照比);只 diff updates 里出现的字段(视图按字段定点提交)。
+        // 删键 patch 失败 = 中止不 SSA:主意图(删除)未成,不提交其余改动。
+        const deletions = {}
+        for (const f of ['labels', 'annotations', 'data']) {
+          const next = updates[f], prev = cur[f]
+          if (!next || !prev) continue
+          const gone = Object.keys(prev).filter(k => !(k in next))
+          if (gone.length) deletions[f] = Object.fromEntries(gone.map(k => [k, null]))
+        }
+        if (Object.keys(deletions).length) {
+          const patch = {}
+          if (deletions.labels || deletions.annotations) patch.metadata = {}
+          if (deletions.labels) patch.metadata.labels = deletions.labels
+          if (deletions.annotations) patch.metadata.annotations = deletions.annotations
+          if (deletions.data) patch.data = deletions.data
+          try {
+            await patchSilent(itemApi(name, ns), patch)
+          } catch (e) {
+            notify('error', `${kind}${i18n.global.t('store.saveFailed')}：${e.message || i18n.global.t('store.permissionDeniedOrConflict')}`)
+            invalidateResource(plural)
+            return { ok: false }
+          }
+        }
         const merged = { ...cur, ...(beforeSave ? beforeSave(updates, cur) : updates) }
         // merged 已过 beforeSave（编码态；与 add() 的明文入参不同空间）——远端清单必须直呼底层
         // 生成器，走 yamlOf 会再跑一次 beforeSave → secrets 全量 data 双重编码（issue#15：
