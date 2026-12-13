@@ -46,8 +46,10 @@ beforeEach(() => {
   }
   globalThis.localStorage = shim
   globalThis.sessionStorage = shim
-  applyYaml.mockClear()
-  k8s.mockClear()
+  // mockReset(而非 mockClear):清调用记录**并**清实现/once 队列——mockClear 不清实现,
+  // 掩码 fail-closed 测试的持久 mockRejectedValue 会泄漏到其后所有测试(2026-12-13 实证)
+  applyYaml.mockReset().mockImplementation(async () => ({ resources: [], applied: [], failed: [], total: 0 }))
+  k8s.mockReset().mockImplementation(async () => ({}))
   getQueryData.mockReset()
   invalidateQueries.mockClear()
   setQueryData.mockClear()
@@ -495,4 +497,93 @@ test('store 暴露全部 17 资源的 add/update/delete', () => {
     expect(typeof store[`update${res}`], `update${res} 应为函数`).toBe('function')
     expect(typeof store[`delete${res}`], `delete${res} 应为函数`).toBe('function')
   }
+})
+
+// ========================================================================
+// issue#27 同族·spec 级删键/删项(2026-12-13 全局审计裁决「全修 4 个」):
+//   · spec 内 map 字段(Service selector / NP podSelector / Quota hard)删键同被
+//     SSA 所有权剪除 → merge-patch 显式 null(与 metadata 同构);
+//   · spec 内关联列表字段(Service ports mergeKey=port / SA imagePullSecrets
+//     mergeKey=name)删项被省略 = 静默存活 → merge-patch 数组**整体替换**
+//     (RFC7386 数组不合并、与所有权无关)。mergeKey 仅用于**检测**被删项。
+// 描述符声明在 RESOURCE_SPECS(specMaps / specArrays);删项 patch 失败同 metadata
+// 同款:中止不 SSA(主意图未成,不提交其余改动)。
+// ========================================================================
+
+test('updateService 删 port 项: merge-patch spec.ports 全量替换,再 SSA', async () => {
+  const store = getStore()
+  const http = { name: 'http', port: 80, targetPort: 8080, protocol: 'TCP', nodePort: null, appProtocol: '' }
+  const metrics = { name: 'metrics', port: 9090, targetPort: 9090, protocol: 'TCP', nodePort: null, appProtocol: '' }
+  stubCache('services', { name: 'my-svc', namespace: 'default', type: 'ClusterIP', selector: { app: 'x' }, portList: [http, metrics] })
+  await store.updateService('my-svc', 'default', { selector: { app: 'x' }, portList: [http] })
+  expect(k8s).toHaveBeenCalledTimes(1)
+  const [path, opts] = k8s.mock.calls[0]
+  expect(path).toBe('/api/v1/namespaces/default/services/my-svc')
+  expect(opts.method).toBe('PATCH')
+  expect(opts.headers['content-type']).toBe('application/merge-patch+json')
+  expect(JSON.parse(opts.body)).toEqual({ spec: { ports: [http] } })
+  // SSA 照常跟上,清单同样只剩一个端口
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+  expect(yamlLoad(applyYaml.mock.calls[0][0]).spec.ports).toHaveLength(1)
+})
+
+test('updateService 删 selector 键: merge-patch spec.selector 显式 null', async () => {
+  const store = getStore()
+  const http = { name: 'http', port: 80, targetPort: 8080, protocol: 'TCP', nodePort: null, appProtocol: '' }
+  stubCache('services', { name: 'my-svc', namespace: 'default', type: 'ClusterIP', selector: { app: 'x', tier: 'y' }, portList: [http] })
+  await store.updateService('my-svc', 'default', { selector: { app: 'x' }, portList: [http] })
+  expect(k8s).toHaveBeenCalledTimes(1)
+  expect(JSON.parse(k8s.mock.calls[0][1].body)).toEqual({ spec: { selector: { tier: null } } })
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+})
+
+test('updateService 端口无增删(纯改值): 不发 merge-patch,直呼 SSA', async () => {
+  const store = getStore()
+  const http = { name: 'http', port: 80, targetPort: 9090, protocol: 'TCP', nodePort: null, appProtocol: '' }
+  stubCache('services', { name: 'my-svc', namespace: 'default', type: 'ClusterIP', selector: { app: 'x' }, portList: [{ ...http, targetPort: 8080 }] })
+  await store.updateService('my-svc', 'default', { selector: { app: 'x' }, portList: [http] })
+  expect(k8s).not.toHaveBeenCalled()
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+})
+
+test('updateNetworkPolicy 删 podSelector 键: merge-patch spec.podSelector.matchLabels null', async () => {
+  const store = getStore()
+  stubCache('networkpolicies', { name: 'np1', namespace: 'default', podSelector: { app: 'x', gone: 'y' }, policyTypes: ['Ingress'] })
+  await store.updateNetworkPolicy('np1', 'default', { podSelector: { app: 'x' } })
+  expect(k8s).toHaveBeenCalledTimes(1)
+  const [path, opts] = k8s.mock.calls[0]
+  expect(path).toBe('/apis/networking.k8s.io/v1/namespaces/default/networkpolicies/np1')
+  expect(JSON.parse(opts.body)).toEqual({ spec: { podSelector: { matchLabels: { gone: null } } } })
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+})
+
+test('updateResourceQuota 删 hard 键: merge-patch spec.hard 显式 null', async () => {
+  const store = getStore()
+  stubCache('resourcequotas', { name: 'rq1', namespace: 'default', hard: { 'limits.cpu': '20', 'requests.memory': '1Gi' }, used: {} })
+  await store.updateResourceQuota('rq1', 'default', { hard: { 'limits.cpu': '20' } })
+  expect(k8s).toHaveBeenCalledTimes(1)
+  expect(JSON.parse(k8s.mock.calls[0][1].body)).toEqual({ spec: { hard: { 'requests.memory': null } } })
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+})
+
+test('updateServiceAccount 删 imagePullSecrets 项: merge-patch 数组整体替换', async () => {
+  const store = getStore()
+  stubCache('serviceaccounts', { name: 'my-sa', namespace: 'default', automountServiceAccountToken: true, imagePullSecrets: [{ name: 'reg-a' }, { name: 'reg-b' }] })
+  await store.updateServiceAccount('my-sa', 'default', { automountServiceAccountToken: true, imagePullSecrets: [{ name: 'reg-a' }] })
+  expect(k8s).toHaveBeenCalledTimes(1)
+  const [path, opts] = k8s.mock.calls[0]
+  expect(path).toBe('/api/v1/namespaces/default/serviceaccounts/my-sa')
+  expect(opts.method).toBe('PATCH')
+  expect(JSON.parse(opts.body)).toEqual({ spec: { imagePullSecrets: [{ name: 'reg-a' }] } })
+  expect(applyYaml).toHaveBeenCalledTimes(1)
+})
+
+test('updateServiceAccount 删项 patch 失败: 中止不 SSA,返回 {ok:false}', async () => {
+  const store = getStore()
+  stubCache('serviceaccounts', { name: 'my-sa', namespace: 'default', automountServiceAccountToken: true, imagePullSecrets: [{ name: 'reg-a' }, { name: 'reg-b' }] })
+  k8s.mockRejectedValueOnce(new Error('RBAC denied'))
+  const r = await store.updateServiceAccount('my-sa', 'default', { automountServiceAccountToken: true, imagePullSecrets: [{ name: 'reg-a' }] })
+  expect(r.ok).toBe(false)
+  expect(applyYaml).not.toHaveBeenCalled()
+  expect(invalidateQueries).toHaveBeenCalled()
 })
